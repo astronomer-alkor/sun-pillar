@@ -1,0 +1,445 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Откуда берётся солнечный столб</title>
+<meta name="description" content="800 тысяч ледяных кристаллов, и для каждого считается, видно ли в нём солнце. Столб получается сам. Двигай ползунок">
+<meta property="og:title" content="Откуда берётся солнечный столб">
+<meta property="og:description" content="800 тысяч ледяных кристаллов, и для каждого считается, видно ли в нём солнце. Столб получается сам">
+<style>
+  html, body { margin: 0; height: 100%; background: #03060f; overflow: hidden; }
+  body { display: grid; place-items: center; }
+  #stage {
+    position: relative; aspect-ratio: 9 / 16;
+    width: min(100vw, 56.25vh); width: min(100vw, 56.25dvh);
+    container-type: inline-size;
+    font-family: ui-rounded, "SF Pro Rounded", "Segoe UI", system-ui, sans-serif;
+    color: #f6e6d2;
+  }
+  canvas { display: block; width: 100%; height: 100%; }
+  .panel { position: absolute; left: 5.6cqw; bottom: 5cqw; width: 50cqw; }
+  .row { display: flex; justify-content: space-between; align-items: baseline; gap: 2cqw; font-size: 3cqw; }
+  output { color: #ffc27d; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  input[type=range] {
+    -webkit-appearance: none; appearance: none; display: block;
+    width: 100%; height: 6cqw; margin: 1cqw 0 0; background: none; cursor: pointer;
+  }
+  input[type=range]::-webkit-slider-runnable-track {
+    height: .6cqw; border-radius: 1cqw;
+    background: linear-gradient(90deg, #ffb163 var(--p, 36%), #51648e var(--p, 36%));
+  }
+  input[type=range]::-moz-range-track { height: .6cqw; border-radius: 1cqw; background: #51648e; }
+  input[type=range]::-moz-range-progress { height: .6cqw; border-radius: 1cqw; background: #ffb163; }
+  input[type=range]::-webkit-slider-thumb {
+    -webkit-appearance: none; width: 4cqw; height: 4cqw; margin-top: -1.7cqw;
+    border-radius: 50%; background: #ffe2bd; box-shadow: 0 0 2.5cqw #ff9d4a;
+  }
+  input[type=range]::-moz-range-thumb {
+    width: 4cqw; height: 4cqw; border: 0;
+    border-radius: 50%; background: #ffe2bd; box-shadow: 0 0 2.5cqw #ff9d4a;
+  }
+  input[type=range]:focus-visible { outline: .3cqw solid #ffc27d; outline-offset: .6cqw; border-radius: 2cqw; }
+  @media (pointer: coarse) {   /* a finger is wider than a mouse pointer */
+    input[type=range] { height: 12cqw; margin-bottom: -3cqw; }
+    input[type=range]::-webkit-slider-thumb { width: 7cqw; height: 7cqw; margin-top: -3.2cqw; }
+    input[type=range]::-moz-range-thumb { width: 7cqw; height: 7cqw; }
+  }
+  #err { position: absolute; inset: 40% 10% auto; text-align: center; font-size: 4cqw; }
+</style>
+</head>
+<body>
+<div id="stage">
+  <canvas id="c" width="1080" height="1920"></canvas>
+  <div class="panel">
+    <div class="row"><label for="s" id="l">Разброс наклона кристаллов</label><output id="o" for="s"></output></div>
+    <input id="s" type="range" min="0.5" max="6" step="0.1" value="2.5">
+  </div>
+  <div id="err" hidden>Для симуляции нужен браузер с WebGL 2</div>
+</div>
+
+<script>
+/*
+  How it works
+  - The observer stands at the origin, y points up, z points forward.
+  - Every crystal has a place in space and a normal that is nearly vertical.
+    Tilts about the two axes are Gaussian, the slider sets their standard deviation.
+  - For every crystal in every frame the line of sight D is reflected off its face:
+    R = D - 2(D·n)n. The crystal flashes only if R hits the disc of the Sun.
+  - Brightness of a glint = Fresnel reflection of ice × visible area of the face / distance².
+  - The pillar itself is not in the code: neither its shape, nor its width, nor its height.
+*/
+// The page is in Russian; everyone else gets English
+const RU = /^(ru|be|uk|kk)/i.test(navigator.language);
+if (!RU) {
+  document.documentElement.lang = 'en';
+  document.title = 'Where a sun pillar comes from';
+  document.getElementById('l').textContent = 'Spread of crystal tilt';
+  document.getElementById('err').textContent = 'The simulation needs a browser with WebGL 2';
+}
+
+const W = 1080, H = 1920;
+const N_MAX = 800000;   // crystals in the air
+const K = 520;          // of them drawn large, as hexagons
+const canvas = document.getElementById('c');
+const gl = canvas.getContext('webgl2', { antialias: true, alpha: false, powerPreference: 'high-performance' });
+
+if (!gl || !(gl.getExtension('EXT_color_buffer_float') || gl.getExtension('EXT_color_buffer_half_float'))) {
+  document.getElementById('err').hidden = false;
+} else {
+  start();
+}
+
+function start() {
+
+const COMMON = `#version 300 es
+precision highp float;
+precision highp int;
+const float FOC = 3400.;                 // focal length, pixels
+const vec2  CEN = vec2(540., 270.);      // the point of the horizon straight ahead
+const vec2  RES = vec2(1080., 1920.);
+const vec3  SUN = normalize(vec3(.0735, .0210, 1.));   // the Sun is 1.2 degrees above the horizon
+const float SUN_R = .00465;              // angular radius of the Sun, radians (0.266 degrees)
+const vec3  SUN_C = vec3(1., .60, .27);
+
+float hash(float x){ return fract(sin(x * 127.1) * 43758.5453); }
+float noise(float x){ float i = floor(x), f = fract(x); f = f*f*(3.-2.*f); return mix(hash(i), hash(i+1.), f); }
+
+// Angle between two directions, accurate for small angles too
+float angTo(vec3 a, vec3 b){ return 2. * asin(min(1., .5 * length(a - b))); }
+
+// Light of the sky and snow in the direction d
+vec3 sky(vec3 d){
+  float a = angTo(d, SUN), h = abs(d.y), az = d.x / d.z - SUN.x / SUN.z;
+  vec3 c = mix(vec3(.050, .100, .235), vec3(.006, .016, .056), smoothstep(0., .42, h));
+  c += vec3(.50, .20, .10) * .55 * exp(-h * 15.) * exp(-az * az * 14.) * step(0., d.z);
+  c += vec3(1., .44, .17) * (.26 * exp(-a * 9.) + .75 * exp(-a * 42.));
+  if (d.y < 0.) c = c * .45 + vec3(.012, .022, .050);
+  return c;
+}
+`;
+
+const CRYSTAL = `
+uniform float uT, uSig;
+layout(location=0) in vec4 aA;           // place and character of the crystal
+layout(location=1) in vec4 aB;           // phases and amplitude of the wobble
+
+// Place: direction q in the image plane and distance z (metres).
+// Fall and drift are linear, so the cloud stays uniform.
+void place(vec4 A, bool big, out vec2 q, out float z){
+  z = big ? mix(7., 70., pow(A.z, 1.25))
+          : pow(mix(216., 512000., A.z), 1./3.);      // uniform by volume, 6-80 m
+  float fall = mix(.25, .55, A.w), wind = .10;
+  vec2 lo = (vec2(-70.) - CEN) / FOC, size = (RES + 140.) / FOC;
+  vec2 s = fract(A.xy + vec2(wind, -fall) * uT / z / size);
+  q = lo + s * size;
+}
+
+// Normal: two independent Gaussian tilts that change as a smooth wobble.
+// Rayleigh amplitude and uniform phase make the tilt Gaussian at any moment.
+vec3 normalOf(vec4 A, vec4 B){
+  vec2 amp = sqrt(-2. * log(max(B.zw, vec2(1e-5))));
+  vec2 w = mix(vec2(.3), vec2(1.1), fract(vec2(A.w * 37.7, A.w * 91.3)));
+  vec2 t = uSig * amp * cos(6.2831853 * B.xy + w * uT);
+  return normalize(vec3(t.x, 1., t.y));
+}
+
+// Reflection of ice (n = 1.31): the outer face plus the bounces inside the plate
+float iceReflect(float c){
+  float e = 1.31 * 1.31, g = sqrt(e - 1. + c * c);
+  float rs = (c - g) / (c + g), rp = (e * c - g) / (e * c + g);
+  float r = .5 * (rs * rs + rp * rp);
+  return 2. * r / (1. + r);
+}
+
+// Part of the solar disc seen in the face. The edge is blurred by diffraction on a small plate
+float sunSeen(vec3 r){ return 1. - smoothstep(SUN_R - .003, SUN_R + .003, angTo(r, SUN)); }
+`;
+
+const VS_QUAD = `#version 300 es
+out vec2 uv;
+void main(){ uv = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2); gl_Position = vec4(uv * 2. - 1., 0., 1.); }`;
+
+// Sky, Sun, forest, snow
+const FS_BACK = COMMON + `
+in vec2 uv; out vec4 o;
+float firs(float x, float w, float hMin, float hMax, float seed){
+  float m = 0., id = floor(x / w);
+  for (float i = -1.; i <= 1.; i++) {
+    float k = id + i, r = hash(k + seed);
+    float dx = abs(x - (k + .5 + .6 * (hash(k * 1.7 + seed) - .5)) * w);
+    float h = mix(hMin, hMax, r * r), u = dx / (h * .27);
+    m = max(m, h * (1. - u) + h * .09 * (fract(u * 4.) - .5) * step(u, 1.));
+  }
+  return m;
+}
+void main(){
+  vec2 p = uv * RES;
+  vec3 d = normalize(vec3((p - CEN) / FOC, 1.));
+  float a = angTo(d, SUN);
+  vec3 c = sky(vec3(d.x, max(d.y, 0.), d.z));
+  c += vec3(9., 6., 3.2) * (1. - smoothstep(SUN_R - .0002, SUN_R + .0002, a));
+
+  // far forest
+  float r1 = CEN.y + 4. + 14. * noise(p.x * .006 + 3.) + firs(p.x, 9., 8., 26., 11.);
+  c = mix(c, vec3(.030, .052, .118) + vec3(.30, .12, .05) * exp(-a * 16.), smoothstep(-.8, .8, r1 - p.y));
+
+  // near forest
+  float r2 = CEN.y - 30. + 22. * noise(p.x * .004 + 9.)
+           + firs(p.x, 19., 12., 54., 47.) * smoothstep(.25, .6, noise(p.x * .009 + 1.));
+  c = mix(c, vec3(.010, .020, .052), smoothstep(-.8, .8, r2 - p.y));
+
+  // snow field
+  float r3 = CEN.y - 42. + 16. * noise(p.x * .0035 + 21.);
+  float dep = clamp((r3 - p.y) / 240., 0., 1.), sx = (p.x - 790.) / 420.;
+  vec3 snow = mix(vec3(.050, .080, .175), vec3(.012, .022, .060), sqrt(dep));
+  snow *= .94 + .12 * noise(p.x * .005 + p.y * .03);
+  snow += vec3(.32, .13, .06) * exp(-dep * 3.5) * exp(-sx * sx);
+  c = mix(c, snow, smoothstep(-1., 1., r3 - p.y));
+
+  c += vec3(1., .48, .18) * (.55 * exp(-a * 75.) + .10 * exp(-a * 18.));   // halo of the bright disc
+  c = 1. - exp(-c * 1.5);
+  c += (fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453) - .5) / 255.;
+  o = vec4(c, 1.);
+}`;
+
+// Glints: the whole reflection is computed here, once per crystal
+const VS_GLINT = COMMON + CRYSTAL + `
+uniform float uGain;
+out float vI;
+void main(){
+  vec2 q; float z;
+  place(aA, gl_VertexID < ${K}, q, z);
+  vec3 D = normalize(vec3(q, 1.));       // from the eye to the crystal
+  vec3 n = normalOf(aA, aB);
+  float s = sunSeen(reflect(D, n));      // is the Sun visible in this face
+  if (s <= 0.) { gl_Position = vec4(2., 2., 2., 1.); gl_PointSize = 1.; vI = 0.; return; }
+  float c = abs(dot(D, n));              // cosine of the incidence angle, also the foreshortening
+  float flux = s * iceReflect(c) * c * 3600. / (z * z) * mix(.6, 1.5, aB.x);
+  float size = clamp(3. + 2.6 * sqrt(flux), 3., 15.);
+  vI = uGain * flux / (size * size);
+  gl_PointSize = size;
+  gl_Position = vec4((q * FOC + CEN) / RES * 2. - 1., 0., 1.);
+}`;
+const FS_GLINT = COMMON + `
+in float vI; out vec4 o;
+void main(){ vec2 p = gl_PointCoord * 2. - 1.; o = vec4(vI * max(0., exp(-4. * dot(p, p)) - .018)); }`;
+
+// Large plates: same place and normal, enlarged so that the shape can be seen
+const VS_HEX = COMMON + CRYSTAL + `
+layout(location=2) in vec3 aP;           // vertex of the prism
+layout(location=3) in vec3 aN;           // normal of its face
+out vec4 vC; out vec2 vL; flat out float vBase; flat out float vFlash;
+void main(){
+  vec2 q; float z;
+  place(aA, true, q, z);
+  vec3 D = normalize(vec3(q, 1.)), n = normalOf(aA, aB);
+  float yaw = 6.2831853 * aB.y + (aB.x - .5) * .5 * uT;
+  vec3 e = normalize(cross(n, vec3(sin(yaw), 0., cos(yaw)))), f = cross(e, n);
+  mat3 M = mat3(e, n, f);
+  vec3 N = M * aN;
+  vC = vec4(0.); vL = vec2(0.); vBase = 0.; vFlash = 0.;
+  if (dot(N, D) >= 0.) { gl_Position = vec4(2., 2., 2., 1.); return; }   // the face is turned away
+  vec3 P = vec3(q * z, z) + M * (aP * mix(.075, .11, aA.w));
+  vec3 R = reflect(D, N);
+  float F = iceReflect(abs(dot(D, N)));
+  vBase = abs(aN.y);
+  vFlash = sunSeen(R) * F;
+  vec3 c = sky(R) * F + vec3(.10, .17, .33) * mix(1.5, .8, vBase);       // reflected sky and scattering in the ice
+  c += SUN_C * .30 * exp(-7. * angTo(D, SUN));                           // light near the Sun
+  vC = vec4(1. - exp(-1.5 * c), mix(.80, .28, smoothstep(8., 60., z)));
+  vL = aP.xz;
+  gl_Position = vec4((P.xy / P.z * FOC + CEN) / RES * 2. - 1., 0., 1.);
+}`;
+const FS_HEX = COMMON + `
+in vec4 vC; in vec2 vL; flat in float vBase; flat in float vFlash; out vec4 o;
+void main(){
+  vec2 p = abs(vL);
+  float h = max(p.y, p.x * .8660254 + p.y * .5) / .8660254;   // 0 in the centre, 1 at the edge of the hexagon
+  float rim = smoothstep(.80, .97, h), ring = 1. - smoothstep(0., .07, abs(h - .52));
+  float k = mix(1., .62 + .75 * rim + .28 * ring, vBase);
+  vec3 c = mix(vC.rgb * k, vec3(1., .90, .70), min(1., vFlash * 1.3));
+  float a = max(vC.a * mix(1., .55 + .45 * rim, vBase), min(1., vFlash));
+  o = vec4(c * a, a);
+}`;
+
+const FS_ACC = COMMON + `
+uniform sampler2D uA; uniform float uK; in vec2 uv; out vec4 o;
+void main(){ o = vec4(texture(uA, uv).rgb, uK); }`;
+
+const FS_BLUR = COMMON + `
+uniform sampler2D uA; uniform vec2 uD; uniform float uL; in vec2 uv; out vec4 o;
+void main(){
+  vec4 s = vec4(0.); float w = 0.;
+  for (int i = -9; i <= 9; i++) { float g = exp(-float(i * i) / 28.); s += g * textureLod(uA, uv + uD * float(i), uL); w += g; }
+  o = s / w;
+}`;
+
+// Sum of the glints: instant, gathered over the exposure, scattered in the lens
+const FS_GLOW = COMMON + `
+uniform sampler2D uA, uB, uC, uE; in vec2 uv; out vec4 o;
+void main(){
+  float g = .12 * texture(uA, uv).r + .8 * texture(uB, uv).r + 1.6 * texture(uC, uv).r + 1.4 * texture(uE, uv).r;
+  o = vec4(1. - exp(-g * SUN_C * 1.6), 1.);
+}`;
+
+function program(vs, fs) {
+  const p = gl.createProgram();
+  for (const [type, src] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+    gl.attachShader(p, s);
+  }
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  const u = {};
+  for (let i = 0; i < gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS); i++) {
+    const name = gl.getActiveUniform(p, i).name;
+    u[name] = gl.getUniformLocation(p, name);
+  }
+  return { p, u };
+}
+const back = program(VS_QUAD, FS_BACK), glint = program(VS_GLINT, FS_GLINT), hex = program(VS_HEX, FS_HEX),
+      acc = program(VS_QUAD, FS_ACC), blur = program(VS_QUAD, FS_BLUR), glow = program(VS_QUAD, FS_GLOW);
+
+// Random properties of the crystals
+let seed = 20240117;
+function rnd() {
+  seed = (seed + 0x6D2B79F5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+}
+const A = new Float32Array(N_MAX * 4), B = new Uint16Array(N_MAX * 4);
+for (let i = 0; i < A.length; i++) { A[i] = rnd(); B[i] = rnd() * 65536; }
+
+function buffer(data) {
+  const b = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+  return b;
+}
+const bufA = buffer(A), bufB = buffer(B);
+
+// Hexagonal prism: two bases and six side faces
+const prism = [];
+{
+  const T = .07, v = i => [Math.cos(i * Math.PI / 3), Math.sin(i * Math.PI / 3)];
+  const put = (x, y, z, n) => prism.push(x, y, z, ...n);
+  for (let i = 0; i < 6; i++) {
+    const [a, b] = v(i), [c, d] = v(i + 1), m = (i + .5) * Math.PI / 3, s = [Math.cos(m), 0, Math.sin(m)];
+    for (const y of [T, -T]) { const n = [0, Math.sign(y), 0]; put(0, y, 0, n); put(a, y, b, n); put(c, y, d, n); }
+    put(a, -T, b, s); put(c, -T, d, s); put(c, T, d, s);
+    put(a, -T, b, s); put(c, T, d, s); put(a, T, b, s);
+  }
+}
+const bufP = buffer(new Float32Array(prism)), prismCount = prism.length / 6;
+
+function vao(instanced) {
+  const o = gl.createVertexArray();
+  gl.bindVertexArray(o);
+  gl.bindBuffer(gl.ARRAY_BUFFER, bufA); gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 0, 0);
+  gl.bindBuffer(gl.ARRAY_BUFFER, bufB); gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 4, gl.UNSIGNED_SHORT, true, 0, 0);
+  if (instanced) {
+    gl.vertexAttribDivisor(0, 1); gl.vertexAttribDivisor(1, 1);
+    gl.bindBuffer(gl.ARRAY_BUFFER, bufP);
+    gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 3, gl.FLOAT, false, 24, 0);
+    gl.enableVertexAttribArray(3); gl.vertexAttribPointer(3, 3, gl.FLOAT, false, 24, 12);
+  }
+  return o;
+}
+const vaoPoints = vao(false), vaoHex = vao(true), vaoEmpty = gl.createVertexArray();
+
+function target(w, h, mip) {
+  const tex = gl.createTexture(), fb = gl.createFramebuffer();
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texStorage2D(gl.TEXTURE_2D, mip ? 4 : 1, gl.RGBA16F, w, h);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, mip ? gl.LINEAR_MIPMAP_NEAREST : gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+  gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
+  return { tex, fb, w, h };
+}
+const tNow = target(W, H), tAcc = target(W, H, true),
+      q1 = target(W / 4, H / 4), q2 = target(W / 4, H / 4),
+      e1 = target(W / 8, H / 8), e2 = target(W / 8, H / 8);
+
+function to(t) { gl.bindFramebuffer(gl.FRAMEBUFFER, t ? t.fb : null); gl.viewport(0, 0, t ? t.w : W, t ? t.h : H); }
+function tex(unit, t, loc) { gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, t.tex); gl.uniform1i(loc, unit); }
+function quad() { gl.bindVertexArray(vaoEmpty); gl.drawArrays(gl.TRIANGLES, 0, 3); }
+function blurPass(src, dst, dx, dy, lod) {
+  to(dst); tex(0, src, blur.u.uA);
+  gl.uniform2f(blur.u.uD, dx / dst.w, dy / dst.h); gl.uniform1f(blur.u.uL, lod); quad();
+}
+
+const slider = document.getElementById('s'), out = document.getElementById('o');
+let goal = 2.5, sigma = 2.5;
+function read() {
+  goal = +slider.value;
+  out.textContent = '±' + (RU ? goal.toFixed(1).replace('.', ',') : goal.toFixed(1)) + '°';
+  slider.setAttribute('aria-valuetext', out.textContent);
+  slider.style.setProperty('--p', (goal - slider.min) / (slider.max - slider.min) * 100 + '%');
+}
+slider.addEventListener('input', read);
+read(); sigma = goal;
+
+let count = N_MAX, last = 0, time = 40, slow = 0, frames = 0;
+
+function frame(now) {
+  requestAnimationFrame(frame);
+  const ms = now - last;
+  if (ms < 10.5) return;                     // keeps 60 frames per second on a 120 Hz screen
+  last = now;
+  const dt = Math.min(ms, 50) / 1000;
+  time += dt;
+  sigma += (goal - sigma) * (1 - Math.exp(-dt * 7));
+
+  // If the GPU is too slow, there are fewer crystals but the same total light
+  if (ms < 200) { slow += ms; frames++; }
+  if (frames === 60) {
+    if (slow / 60 > 21 && count > 150000) count = Math.max(150000, Math.floor(count * .75));
+    slow = frames = 0;
+  }
+  const sig = sigma * Math.PI / 180;
+
+  // 1. Glints of this frame
+  to(tNow); gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
+  gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE);
+  gl.useProgram(glint.p);
+  gl.uniform1f(glint.u.uT, time); gl.uniform1f(glint.u.uSig, sig);
+  gl.uniform1f(glint.u.uGain, 4500 * N_MAX / count);
+  gl.bindVertexArray(vaoPoints); gl.drawArrays(gl.POINTS, 0, count);
+
+  // 2. Exposure: the eye and the camera add up light over a fraction of a second
+  to(tAcc); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+  gl.useProgram(acc.p); tex(0, tNow, acc.u.uA);
+  gl.uniform1f(acc.u.uK, 1 - Math.exp(-dt / .35)); quad();
+  gl.disable(gl.BLEND);
+  gl.bindTexture(gl.TEXTURE_2D, tAcc.tex); gl.generateMipmap(gl.TEXTURE_2D);
+
+  // 3. Soft glow around the glints
+  gl.useProgram(blur.p);
+  blurPass(tAcc, q1, 1, 0, 2); blurPass(q1, q2, 0, 1, 0);
+  blurPass(q2, e1, 1, 0, 0);   blurPass(e1, e2, 0, 1, 0);
+
+  // 4. Frame: background, plates, glints
+  to(null);
+  gl.useProgram(back.p); quad();
+  gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+  gl.useProgram(hex.p);
+  gl.uniform1f(hex.u.uT, time); gl.uniform1f(hex.u.uSig, sig);
+  gl.bindVertexArray(vaoHex); gl.drawArraysInstanced(gl.TRIANGLES, 0, prismCount, K);
+  gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_COLOR);
+  gl.useProgram(glow.p);
+  tex(0, tNow, glow.u.uA); tex(1, tAcc, glow.u.uB); tex(2, q2, glow.u.uC); tex(3, e2, glow.u.uE); quad();
+  gl.disable(gl.BLEND);
+}
+requestAnimationFrame(frame);
+
+}
+</script>
+</body>
+</html>
